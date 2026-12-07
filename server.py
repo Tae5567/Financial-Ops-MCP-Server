@@ -1,6 +1,7 @@
 # FinOps MCP server. This file only *exposes* finops logic as MCP tools.
 import functools
 import logging
+import os
 import sqlite3
 import sys
 import time
@@ -8,14 +9,14 @@ import uuid
 from datetime import date
 from typing import Annotated, Literal
 
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
-from finops import queries, reconciliation
-from finops.errors import FinOpsError, QueryTimeout, Unavailable
+from finops import auth, queries, reconciliation
+from finops.errors import FinOpsError, QueryTimeout, Unauthenticated, Unavailable
 from finops.models import (DiscrepancyReport, ExpectedSettlement, MerchantSummary,
                            SettlementStatusReport, TransactionList)
 
@@ -60,40 +61,78 @@ def _classify(exc: Exception) -> FinOpsError | None:
     return None
 
 
-def guarded(fn):
-    """Wrap every tool: one call id, timing, a log line per call, and consistent errors.
+# Tool name -> the permission it requires. Filled in by @guarded.
+TOOL_PERMISSIONS: dict[str, str | None] = {}
 
+
+def _current_principal() -> auth.Principal:
+    # The client passes the key in this server process's environment.
+    return auth.authenticate(os.environ.get("FINOPS_API_KEY"))
+
+
+def guarded(permission: str | None):
+    """Wrap a tool: authenticate, authorise, time, log, and translate errors.
+
+    permission=None means any authenticated caller may use the tool.
     functools.wraps copies the signature and annotations, so the SDK still builds the
     same input/output schemas from the original function.
     """
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        call_id = uuid.uuid4().hex[:8]
-        started = time.perf_counter()
-        try:
-            result = fn(*args, **kwargs)
-        except Exception as exc:
-            ms = (time.perf_counter() - started) * 1000
-            err = _classify(exc)
-            if err is None:
-                # Our bug: full traceback in the log, nothing internal sent to the model.
-                log.exception("call=%s tool=%s args=%s outcome=INTERNAL ms=%.0f",
-                              call_id, fn.__name__, kwargs, ms)
-                raise ToolError(f"[INTERNAL] Unexpected error (ref {call_id}). It has been logged. "
-                                "retryable: no") from None
-            log.warning("call=%s tool=%s args=%s outcome=%s ms=%.0f msg=%s",
-                        call_id, fn.__name__, kwargs, err.code, ms, err)
-            raise ToolError(f"[{err.code}] {err} retryable: {'yes' if err.retryable else 'no'}") from None
-        log.info("call=%s tool=%s args=%s outcome=OK ms=%.0f",
-                 call_id, fn.__name__, kwargs, (time.perf_counter() - started) * 1000)
-        return result
-    return wrapper
+    def decorator(fn):
+        TOOL_PERMISSIONS[fn.__name__] = permission
+
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            call_id = uuid.uuid4().hex[:8]
+            started = time.perf_counter()
+            user = "anonymous"
+            try:
+                principal = _current_principal()
+                user = principal.user_id
+                if permission is not None:
+                    auth.authorize(principal, permission, kwargs.get("merchant_id"))
+                result = fn(*args, **kwargs)
+            except Exception as exc:
+                ms = (time.perf_counter() - started) * 1000
+                err = _classify(exc)
+                if err is None:
+                    log.exception("call=%s user=%s tool=%s args=%s outcome=INTERNAL ms=%.0f",
+                                  call_id, user, fn.__name__, kwargs, ms)
+                    raise ToolError(f"[INTERNAL] Unexpected error (ref {call_id}). It has been logged. "
+                                    "retryable: no") from None
+                log.warning("call=%s user=%s tool=%s args=%s outcome=%s ms=%.0f msg=%s",
+                            call_id, user, fn.__name__, kwargs, err.code, ms, err)
+                raise ToolError(f"[{err.code}] {err} retryable: {'yes' if err.retryable else 'no'}") from None
+            log.info("call=%s user=%s tool=%s args=%s outcome=OK ms=%.0f",
+                     call_id, user, fn.__name__, kwargs, (time.perf_counter() - started) * 1000)
+            return result
+        return wrapper
+    return decorator
+
+
+# Identity
+class WhoAmI(BaseModel):
+    user_id: str
+    role: str
+    permissions: list[str]
+    merchant_scope: list[str] | None = Field(description="Merchants this caller may access; null = all")
+
+
+@mcp.tool(annotations=READ_ONLY)
+@guarded(permission=None)
+def whoami() -> WhoAmI:
+    """Show who the server thinks you are: user, role, permissions and merchant scope.
+
+    Call this first if a tool returns PERMISSION_DENIED, to see what you are allowed to do.
+    """
+    p = _current_principal()
+    return WhoAmI(user_id=p.user_id, role=p.role, permissions=sorted(p.permissions),
+                  merchant_scope=sorted(p.merchant_scope) if p.merchant_scope else None)
 
 
 
 # Read-only data tools 
 @mcp.tool(annotations=READ_ONLY)
-@guarded
+@guarded("transactions:read")
 def get_transactions(
     start_date: Day,
     end_date: Day,
@@ -115,7 +154,7 @@ def get_transactions(
 
 
 @mcp.tool(annotations=READ_ONLY)
-@guarded
+@guarded("settlements:read")
 def get_settlement_status(business_date: Day, merchant_id: MerchantId | None = None) -> SettlementStatusReport:
     """Check settlement payouts for one business date (the day the transactions happened).
 
@@ -127,7 +166,7 @@ def get_settlement_status(business_date: Day, merchant_id: MerchantId | None = N
 
 
 @mcp.tool(annotations=READ_ONLY)
-@guarded
+@guarded("merchants:read")
 def get_merchant_summary(merchant_id: MerchantId, start_date: Day, end_date: Day) -> MerchantSummary:
     """Summarise one merchant's performance over a date range (max 31 days).
 
@@ -138,9 +177,9 @@ def get_merchant_summary(merchant_id: MerchantId, start_date: Day, end_date: Day
 
 
 
-# Reconciliation tools
+# Reconciliation tools 
 @mcp.tool(annotations=READ_ONLY)
-@guarded
+@guarded("reconciliation:run")
 def calculate_expected_settlement(merchant_id: MerchantId, business_date: Day) -> ExpectedSettlement:
     """Recompute what one merchant SHOULD be paid for one business date, from its transactions.
 
@@ -152,7 +191,7 @@ def calculate_expected_settlement(merchant_id: MerchantId, business_date: Day) -
 
 
 @mcp.tool(annotations=READ_ONLY)
-@guarded
+@guarded("reconciliation:run")
 def find_discrepancies(business_date: Day, merchant_id: MerchantId | None = None) -> DiscrepancyReport:
     """Reconcile one business date: compare transactions, settlement records and actual payouts.
 
@@ -164,6 +203,27 @@ def find_discrepancies(business_date: Day, merchant_id: MerchantId | None = None
     """
     return reconciliation.find_discrepancies(business_date, merchant_id)
 
+
+# Least-privilege discovery 
+def _hide_unpermitted_tools() -> None:
+    """Remove tools this caller can't use, so the model never even sees them.
+
+    This is NOT the security boundary (every call is still checked in @guarded);
+    it just keeps the model from planning around tools it can't use.
+    """
+    try:
+        principal = _current_principal()
+    except Unauthenticated as e:
+        log.warning("Startup: %s Only 'whoami' will be listed.", e)
+        principal = None
+    for name, perm in TOOL_PERMISSIONS.items():
+        if perm is not None and (principal is None or not principal.can(perm)):
+            mcp.remove_tool(name)
+    if principal:
+        log.info("Startup: authenticated as %s (%s)", principal.user_id, principal.role)
+
+
+_hide_unpermitted_tools()
 
 if __name__ == "__main__":
     mcp.run()

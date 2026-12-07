@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import sys
 from datetime import datetime, timedelta, timezone
 
@@ -24,7 +25,8 @@ async def call(session: ClientSession, name: str, args: dict, max_chars: int = 1
 
 
 async def main() -> None:
-    server = StdioServerParameters(command=sys.executable, args=["server.py"])
+    server = StdioServerParameters(command=sys.executable, args=["server.py"],
+                                   env={"FINOPS_API_KEY": os.environ.get("FINOPS_API_KEY", "")})
     async with stdio_client(server) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
@@ -33,7 +35,10 @@ async def main() -> None:
             tools = await session.list_tools()
             print("Discovered tools:")
             for t in tools.tools:
-                print(f"  - {t.name}: {t.description.splitlines()[0]}")
+                lines = (t.description or "").strip().splitlines()
+                print(f"  - {t.name}: {lines[0] if lines else '(NO DESCRIPTION)'}")
+                
+            await call(session, "whoami", {})
 
             # 2. Reconciliation
             await call(session, "find_discrepancies", {"business_date": YESTERDAY}, max_chars=4000)

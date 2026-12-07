@@ -25,3 +25,13 @@ class Unavailable(FinOpsError):
     """The database is missing, locked or unreachable. Retrying later may work."""
     code = "UNAVAILABLE"
     retryable = True
+
+
+class Unauthenticated(FinOpsError):
+    """No API key, or the key is unknown or revoked. The caller cannot fix this by itself."""
+    code = "UNAUTHENTICATED"
+
+
+class PermissionDenied(FinOpsError):
+    """The caller is known, but their role or merchant scope does not allow this."""
+    code = "PERMISSION_DENIED"
