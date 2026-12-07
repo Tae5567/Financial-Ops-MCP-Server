@@ -2,6 +2,7 @@ import random
 from datetime import date, datetime, time, timedelta, timezone
 
 from finops.db import DB_PATH, SCHEMA_PATH, connect
+from finops.fees import fee_for
 
 random.seed(42)
 
@@ -15,11 +16,6 @@ MERCHANTS = [
 ]
 
 DAYS_OF_HISTORY = 7
-
-
-def fee_for(amount_kobo: int, fee_bps: int, cap_kobo: int) -> int:
-  # Percentage fee, rounded down to the kobo, capped
-    return min(amount_kobo * fee_bps // 10_000, cap_kobo)
 
 
 def iso(d: date, seconds_into_day: int) -> str:

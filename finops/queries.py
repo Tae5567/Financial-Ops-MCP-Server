@@ -1,23 +1,30 @@
-"""Read-only business queries. Plain Python: no MCP here, so it is easy to test.
+"""Read-only business queries. 
 
 Every query is parameterised (?) and every input has already been validated by the
 time it gets here. Nothing in this file can write to the database: it only ever
 uses connect(read_only=True).
 """
-from datetime import date, timedelta
+from datetime import date, datetime, timezone
 
 from finops.db import connect
+from finops.errors import InvalidArgument, NotFound
 from finops.models import (MerchantSummary, Settlement, SettlementStatusReport, Transaction,
                            TransactionList, naira)
 
 MAX_RANGE_DAYS = 31
 
 
-class QueryError(ValueError):
-    """A problem with the request that the caller (the LLM) can fix."""
+QueryError = InvalidArgument
+
+
+def check_not_future(d: date) -> None:
+    today = datetime.now(timezone.utc).date()
+    if d > today:
+        raise QueryError(f"{d} is in the future (today is {today} UTC)")
 
 
 def _check_range(start: date, end: date) -> None:
+    check_not_future(start)
     if end < start:
         raise QueryError(f"end_date {end} is before start_date {start}")
     if (end - start).days + 1 > MAX_RANGE_DAYS:
@@ -27,7 +34,7 @@ def _check_range(start: date, end: date) -> None:
 def _require_merchant(conn, merchant_id: str):
     row = conn.execute("SELECT * FROM merchants WHERE id = ?", (merchant_id,)).fetchone()
     if row is None:
-        raise QueryError(f"Unknown merchant_id '{merchant_id}'")
+        raise NotFound(f"Unknown merchant_id '{merchant_id}'")
     return row
 
 
@@ -88,6 +95,7 @@ def get_transactions(start: date, end: date, merchant_id: str | None = None,
 
 
 def get_settlement_status(business_date: date, merchant_id: str | None = None) -> SettlementStatusReport:
+    check_not_future(business_date)
     d = business_date.isoformat()
     sql = """
         SELECT s.*, m.name AS merchant_name,

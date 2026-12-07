@@ -8,16 +8,19 @@ from datetime import datetime, timedelta, timezone
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-YESTERDAY = (datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat()
+TODAY = datetime.now(timezone.utc).date()
+YESTERDAY = (TODAY - timedelta(days=1)).isoformat()
+TOMORROW = (TODAY + timedelta(days=1)).isoformat()
 
 
-async def call(session: ClientSession, name: str, args: dict) -> None:
+async def call(session: ClientSession, name: str, args: dict, max_chars: int = 1500) -> None:
     print(f"\n=== {name}({json.dumps(args)})")
-    result = await session.call_tool(name, args)
+    # Client-side timeout
+    result = await session.call_tool(name, args, read_timeout_seconds=30)
     if result.is_error:
         print("ERROR:", result.content[0].text)
     else:
-        print(json.dumps(result.structured_content, indent=2)[:1500])
+        print(json.dumps(result.structured_content, indent=2)[:max_chars])
 
 
 async def main() -> None:
@@ -32,19 +35,17 @@ async def main() -> None:
             for t in tools.tools:
                 print(f"  - {t.name}: {t.description.splitlines()[0]}")
 
-            # 2. Invocation
-            await call(session, "get_settlement_status", {"business_date": YESTERDAY})
-            await call(session, "get_transactions", {
-                "start_date": YESTERDAY, "end_date": YESTERDAY,
-                "settlement_state": "not_settled"})
-            await call(session, "get_merchant_summary", {
-                "merchant_id": "M003", "start_date": "2026-01-01", "end_date": "2026-01-31"})
+            # 2. Reconciliation
+            await call(session, "find_discrepancies", {"business_date": YESTERDAY}, max_chars=4000)
+            await call(session, "calculate_expected_settlement",
+                       {"merchant_id": "M002", "business_date": YESTERDAY})
 
-            # 3. Bad inputs: these should fail cleanly, not crash
+            # 3. Error handling
             await call(session, "get_merchant_summary", {
                 "merchant_id": "M999", "start_date": YESTERDAY, "end_date": YESTERDAY})
             await call(session, "get_transactions", {
                 "start_date": "2026-01-01", "end_date": "2026-06-01"})
+            await call(session, "find_discrepancies", {"business_date": TOMORROW})
             await call(session, "get_transactions", {
                 "start_date": YESTERDAY, "end_date": YESTERDAY, "merchant_id": "1; DROP TABLE merchants"})
 
